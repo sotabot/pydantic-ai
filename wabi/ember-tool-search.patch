@@ -1,0 +1,184 @@
+From 81778b075c542d4d102847b08e568265ae4784a2 Mon Sep 17 00:00:00 2001
+From: Lesha Ivanovsky <lesha.ivanovsky@gmail.com>
+Date: Thu, 10 Dec 2026 11:44:45 -0800
+Subject: [PATCH] Preserve Meta prompt cache when capabilities reveal tools
+
+---
+ .../pydantic_ai/models/__init__.py            |  8 +++-
+ pydantic_ai_slim/pydantic_ai/models/openai.py | 15 +++++-
+ .../pydantic_ai/profiles/__init__.py          |  7 +--
+ .../pydantic_ai/toolsets/_tool_search.py      |  4 +-
+ tests/models/test_openai_responses.py         | 47 +++++++++++++++++++
+ 5 files changed, 74 insertions(+), 7 deletions(-)
+
+diff --git a/pydantic_ai_slim/pydantic_ai/models/__init__.py b/pydantic_ai_slim/pydantic_ai/models/__init__.py
+index 57a8968a79967db0e4d9e8d722af732ccc5bfc04..730dc215807a5b38c2c1d68581ca0ef728f52152 100644
+--- a/pydantic_ai_slim/pydantic_ai/models/__init__.py
++++ b/pydantic_ai_slim/pydantic_ai/models/__init__.py
+@@ -1244,11 +1244,15 @@ class Model(AbstractModel, Generic[InterfaceClient]):
+ 
+     def _resolve_request_tools(self, params: ModelRequestParameters) -> ModelRequestParameters:
+         """Resolve native tools, their local fallbacks, and deferred-tool visibility for this model."""
++        withhold_schemas = self._can_withhold_tool_schemas
++        if self.tool_deferral_mode == 'with_client_tool_search' and params.output_mode == 'native':
++            # Meta Responses cannot combine client tool search with JSON schema output.
++            withhold_schemas = None
+         return resolve_request_tools(
+             params,
+             self.profile.get('supported_native_tools', SUPPORTED_NATIVE_TOOLS),
+             unsupported_settings=self.unsupported_native_tool_settings,
+-            can_withhold_tool_schemas=self._can_withhold_tool_schemas,
++            can_withhold_tool_schemas=withhold_schemas,
+             tool_addition_mode=self.tool_addition_mode,
+         )
+ 
+@@ -1260,7 +1264,7 @@ class Model(AbstractModel, Generic[InterfaceClient]):
+         The result feeds the single `tool_visibility` decision table; `defer_loading` is unchanged.
+         """
+         tool_deferral_mode = self.tool_deferral_mode
+-        if tool_deferral_mode == 'standalone':
++        if tool_deferral_mode in ('standalone', 'with_client_tool_search'):
+             return True
+         if tool_deferral_mode == 'with_tool_search':
+             return any(isinstance(t, ToolSearchTool) for t in native_tools)
+diff --git a/pydantic_ai_slim/pydantic_ai/models/openai.py b/pydantic_ai_slim/pydantic_ai/models/openai.py
+index 5c021adcdc949620481d2c50e1ac7b4b6d4401c5..ccccc090c31229adc909a8571670e93aac21885d 100644
+--- a/pydantic_ai_slim/pydantic_ai/models/openai.py
++++ b/pydantic_ai_slim/pydantic_ai/models/openai.py
+@@ -2458,7 +2458,7 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
+         {'frequency_penalty', 'logit_bias', 'presence_penalty', 'seed', 'stop_sequences', 'top_k'}
+     )
+ 
+-    supported_tool_deferral_modes = frozenset({'with_tool_search'})
++    supported_tool_deferral_modes = frozenset({'with_tool_search', 'with_client_tool_search'})
+     supported_tool_addition_modes = frozenset({'with_definitions'})
+     # Responses only: `OpenAIChatModel` shares this model family's profile but has no compaction
+     # surface, and the Responses API bills replayed pre-boundary items, so the trim is what makes
+@@ -3221,6 +3221,19 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
+                 **dict.fromkeys(sorted(lost_reveals), 'visible'),
+             }
+             wire_request_parameters = replace(model_request_parameters, tool_visibility=tool_visibility)
++        if (
++            self.tool_deferral_mode == 'with_client_tool_search'
++            and 'deferred' in (wire_request_parameters.tool_visibility or {}).values()
++        ):
++            # Meta requires a client search tool beside predeclared deferred schemas.
++            # The existing history projection turns availability deltas into search exchanges.
++            wire_request_parameters = replace(
++                wire_request_parameters,
++                native_tools=[
++                    *(tool for tool in wire_request_parameters.native_tools if not isinstance(tool, ToolSearchTool)),
++                    ToolSearchTool(strategy='custom'),
++                ],
++            )
+         history_declared_tool_names = {
+             tool.name
+             for tool in wire_request_parameters.function_tools
+diff --git a/pydantic_ai_slim/pydantic_ai/profiles/__init__.py b/pydantic_ai_slim/pydantic_ai/profiles/__init__.py
+index c82a7e21e813ebea0f851c3cdae37c3f6fc853f2..b46d7f7372f4303d6a9582fa3f0961d6fbef26c5 100644
+--- a/pydantic_ai_slim/pydantic_ai/profiles/__init__.py
++++ b/pydantic_ai_slim/pydantic_ai/profiles/__init__.py
+@@ -33,7 +33,7 @@ __all__ = [
+     'prompt_cache_outlook',
+ ]
+ 
+-ToolDeferralMode: TypeAlias = Literal['standalone', 'with_tool_search']
++ToolDeferralMode: TypeAlias = Literal['standalone', 'with_tool_search', 'with_client_tool_search']
+ ToolAdditionMode: TypeAlias = Literal['by_reference', 'with_definitions']
+ 
+ 
+@@ -320,8 +320,9 @@ class ModelProfile(TypedDict, total=False):
+     """When the provider permits a `tools` entry whose schema is withheld. Default: `None`.
+ 
+     `'standalone'` permits the deferral flag on its own. `'with_tool_search'` permits it only when a
+-    tool-search tool is present in the same request. `None` means hidden tools can only be withheld
+-    from the wire. Unsupported deferral is handled on a best-effort basis by withholding the tool.
++    tool-search tool is present in the same request. `'with_client_tool_search'` supplies a
++    client-executed search tool as the reveal channel. `None` means hidden tools can only be
++    withheld from the wire. Unsupported deferral is handled by withholding the tool.
+     """
+ 
+     tool_addition_mode: ToolAdditionMode | None
+diff --git a/pydantic_ai_slim/pydantic_ai/toolsets/_tool_search.py b/pydantic_ai_slim/pydantic_ai/toolsets/_tool_search.py
+index dde0b30ec9a908609a9682d1d418b712dfba4ab9..d3f66058c305861aa9f00d612a306670dcc366b5 100644
+--- a/pydantic_ai_slim/pydantic_ai/toolsets/_tool_search.py
++++ b/pydantic_ai_slim/pydantic_ai/toolsets/_tool_search.py
+@@ -392,7 +392,9 @@ class ToolSearchToolset(WrapperToolset[AgentDepsT]):
+         # it would both register a phantom fallback that suppresses the
+         # "unsupported builtin" raise AND leave a redundant function tool on the wire
+         # alongside the native builtin on providers that DO support it.
+-        if self.enable_fallback and searchable:
++        if self.enable_fallback and (
++            searchable or ctx.model.profile.get('tool_deferral_mode') == 'with_client_tool_search'
++        ):
+             result[_SEARCH_TOOLS_NAME] = self._build_search_tool(ctx, searchable)
+ 
+         return result
+diff --git a/tests/models/test_openai_responses.py b/tests/models/test_openai_responses.py
+index eeef1e1249d0ba063fa30afefb879885aff22fd4..90353f8c35b428e5e28945b9c952a7fe7e74bd73 100644
+--- a/tests/models/test_openai_responses.py
++++ b/tests/models/test_openai_responses.py
+@@ -137,6 +137,7 @@ with try_import() as imports_successful:
+     from pydantic_ai.models.openai_codex import OpenAICodexModel
+     from pydantic_ai.providers.anthropic import AnthropicProvider
+     from pydantic_ai.providers.azure import AzureProvider
++    from pydantic_ai.providers.meta import MetaProvider
+     from pydantic_ai.providers.openai import OpenAIProvider
+     from pydantic_ai.providers.openai_codex import OpenAICodexProvider
+     from pydantic_ai.providers.openrouter import OpenRouterProvider
+@@ -261,6 +262,52 @@ async def test_tool_availability_delta_uses_additional_tools(allow_model_request
+     assert wire_tool['defer_loading'] is True
+ 
+ 
++async def test_meta_capability_reveal_keeps_top_level_tools(allow_model_requests: None) -> None:
++    # Compare outgoing requests directly: cassette matching does not protect the cache prefix.
++    reply = response_message(
++        [
++            ResponseOutputMessage(
++                id='output-1',
++                content=[ResponseOutputText(text='ok', type='output_text', annotations=[])],
++                role='assistant',
++                status='completed',
++                type='message',
++            )
++        ]
++    )
++    client = MockOpenAIResponses.create_mock([reply, reply])
++    model = OpenAIResponsesModel(
++        'muse-ember-1.0',
++        provider=MetaProvider(openai_client=client),
++        profile=OpenAIModelProfile(tool_deferral_mode='with_client_tool_search', tool_addition_mode=None),
++    )
++    tool = ToolDefinition(
++        name='lookup_refund_policy',
++        description='Look up the refund policy for an order.',
++        parameters_json_schema={'type': 'object'},
++        defer_loading=True,
++        capability_id='refunds',
++    )
++    eager = ToolDefinition(name='read_order', parameters_json_schema={'type': 'object'})
++    before: list[ModelMessage] = [ModelRequest.user_text_prompt('Can I get a refund?')]
++    after = [*before, ModelRequest(parts=[ToolAvailabilityDeltaPart(tools_added=[tool.name])])]
++    for history, revealed in ((before, set[str]()), (after, {tool.name})):
++        parameters = ModelRequestParameters(function_tools=[eager, tool], revealed_tool_names=revealed)
++        await model.request(model.prepare_messages(history, parameters), None, parameters)
++
++    before_request, after_request = get_mock_responses_kwargs(client)
++    assert json.dumps(before_request['tools']) == json.dumps(after_request['tools'])
++    search, eager_declaration, declaration = before_request['tools']
++    assert (search['type'], search['execution']) == ('tool_search', 'client')
++    assert eager_declaration['name'] == eager.name
++    assert declaration['name'] == tool.name and declaration['defer_loading'] is True
++    assert after_request['input'][: len(before_request['input'])] == before_request['input']
++    call, result = after_request['input'][-2:]
++    assert (call['type'], result['type']) == ('tool_search_call', 'tool_search_output')
++    assert result['call_id'] == call['call_id']
++    assert result['tools'] == [declaration]
++
++
+ async def test_tool_availability_delta_ignores_visible_and_unknown_tools() -> None:
+     model = OpenAIResponsesModel('gpt-5.6', provider=OpenAIProvider(api_key='not-used'))
+     _, items = await model._map_messages(  # pyright: ignore[reportPrivateUsage]
+-- 
+2.54.0 (Apple Git-157)
+
